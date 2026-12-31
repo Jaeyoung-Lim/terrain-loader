@@ -38,7 +38,10 @@ class TerrainDownloader:
             1: "1m - Highest detail (urban areas, large file sizes)",
             3: "3m - High detail (good coverage, moderate file sizes)", 
             10: "10m - Standard detail (nationwide coverage, small files)",
-            30: "30m - Lower detail (nationwide coverage, very small files)"
+            30: "30m - Lower detail (nationwide coverage, very small files)",
+            50: "50m - Low detail (large area coverage, tiny files)",
+            100: "100m - Very low detail (large area coverage, minimal files)",
+            200: "200m - Coarse detail (very large area coverage, minimal files)"
         }
     
     def set_resolution(self, resolution_meters):
@@ -84,18 +87,32 @@ class TerrainDownloader:
             # Use adaptive minimum constraints to avoid massive expansion for small areas
             # For very small areas, use a smaller minimum to preserve user intent
             min_pixels = 16 if (natural_width < 16 or natural_height < 16) else 32
-            
-            # Apply constraints: minimum adaptive, maximum 4096 pixels
-            width = max(min_pixels, min(4096, natural_width))
-            height = max(min_pixels, min(4096, natural_height))
-            
-            # Log if constraints are applied
+
+            # Only enforce a floor here - never cap the ceiling. Capping would shrink the
+            # grid's geographic extent (it grows from the SW corner at a fixed pixel size),
+            # silently cropping the output to less than the requested area.
+            large_area_threshold = 4096
+            width = max(min_pixels, natural_width)
+            height = max(min_pixels, natural_height)
+
+            warnings = []
+
             if width != natural_width or height != natural_height:
-                logger.info(f"Applied size constraints: {natural_width}x{natural_height} → {width}x{height}")
+                logger.info(f"Applied minimum size constraint: {natural_width}x{natural_height} → {width}x{height}")
                 expansion_factor = (width * height) / (natural_width * natural_height) if natural_width > 0 and natural_height > 0 else 1
                 if expansion_factor > 2:
                     logger.warning(f"Area expansion: {expansion_factor:.1f}x due to minimum size constraints")
                     logger.info(f"Consider selecting a larger area to avoid expansion")
+
+            if width > large_area_threshold or height > large_area_threshold:
+                msg = (
+                    f"Requested area needs {width}x{height} pixels at {self.pixel_size:.0f}m "
+                    f"resolution - larger than the usual {large_area_threshold}px working size. "
+                    f"The full extent will still be downloaded, but the file will be larger and "
+                    f"processing will take longer. Select a coarser resolution to shrink the file."
+                )
+                logger.warning(msg)
+                warnings.append(msg)
             
             # Snap to exact pixel boundaries to eliminate sub-pixel misalignment
             xmin_snapped = np.floor(xmin / self.pixel_size) * self.pixel_size
@@ -115,13 +132,48 @@ class TerrainDownloader:
                 'height': height,
                 'transform': reference_transform,
                 'crs': target_crs,
-                'bounds': (xmin_snapped, ymin_snapped, xmax_snapped, ymax_snapped)
+                'bounds': (xmin_snapped, ymin_snapped, xmax_snapped, ymax_snapped),
+                'warnings': warnings
             }
             
         except Exception as e:
             logger.error(f"Error creating reference grid: {str(e)}")
             return None
-    
+
+    def compute_padded_download_bounds(self, reference_grid):
+        """Compute a WGS84 bbox guaranteed to fully cover the UTM reference grid once reprojected.
+
+        A WGS84 bbox is an axis-aligned rectangle in lon/lat, but reprojecting it into UTM
+        produces a slightly trapezoidal shape over large north-south extents (meridians
+        converge). If we simply requested data for the two opposite corners of the target
+        UTM rectangle, the other two corners of that rectangle can fall outside the actual
+        reprojected data footprint, leaving real no-data gaps. Back-transforming all 4 UTM
+        corners to WGS84 and taking their min/max gives a WGS84 bbox whose reprojection is
+        guaranteed to cover the full target rectangle (verified empirically: the drift is
+        monotonic with latitude/longitude at this scale, so corner coverage implies edge
+        coverage).
+        """
+        xmin, ymin, xmax, ymax = reference_grid['bounds']
+        inverse_transformer = Transformer.from_crs(reference_grid['crs'], "EPSG:4326", always_xy=True)
+
+        corners = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)]
+        lons, lats = [], []
+        for x, y in corners:
+            lon, lat = inverse_transformer.transform(x, y)
+            lons.append(lon)
+            lats.append(lat)
+
+        # Small extra buffer (in degrees) so bilinear resampling near the edges has
+        # neighboring source pixels to draw from, beyond the exact minimum coverage.
+        buffer_deg = max(0.01, 5 * self.pixel_size / 111320.0)
+
+        return {
+            'west': min(lons) - buffer_deg,
+            'east': max(lons) + buffer_deg,
+            'south': min(lats) - buffer_deg,
+            'north': max(lats) + buffer_deg,
+        }
+
     def align_to_perfect_grid(self, input_path, reference_grid, is_elevation=True):
         """Align a raster to the perfect reference grid with gap filling"""
         try:
@@ -1634,25 +1686,34 @@ class TerrainDownloader:
             # Create perfect reference grid
             download_progress[job_id]['status'] = 'creating_reference_grid'
             reference_grid = self.create_perfect_reference_grid(bounds, utm_crs)
+            if reference_grid and reference_grid.get('warnings'):
+                download_progress[job_id]['warnings'].extend(reference_grid['warnings'])
             if not reference_grid:
                 raise Exception("Failed to create reference grid")
-            
+
             download_progress[job_id]['progress'] = 20
-            
+
+            # Request a WGS84 bbox slightly wider than the raw request bounds so that,
+            # once reprojected into the UTM reference grid, the source data fully covers
+            # it. A WGS84 rectangle reprojects to a trapezoid over large north-south
+            # extents (meridian convergence), so downloading only the raw bounds can leave
+            # real no-data gaps at two opposite corners of the reference grid.
+            download_bounds = self.compute_padded_download_bounds(reference_grid)
+
             files_created = []
             temp_files = []
-            
+
             # Process elevation data
             if include_elevation:
                 download_progress[job_id]['status'] = 'downloading_elevation'
                 download_progress[job_id]['progress'] = 30
-                
+
                 try:
-                    elevation_temp = self.download_elevation_data(bounds, job_id)
+                    elevation_temp = self.download_elevation_data(download_bounds, job_id)
                     temp_files.append(elevation_temp)
-                    
+
                     # Add proper georeferencing if needed
-                    elevation_georef = self.add_proper_georeferencing(elevation_temp, bounds)
+                    elevation_georef = self.add_proper_georeferencing(elevation_temp, download_bounds)
                     if elevation_georef != elevation_temp:
                         temp_files.append(elevation_georef)
                     
@@ -1705,11 +1766,11 @@ class TerrainDownloader:
                 download_progress[job_id]['progress'] = 60
                 
                 try:
-                    imagery_temp = self.download_imagery_data(bounds, job_id)
+                    imagery_temp = self.download_imagery_data(download_bounds, job_id)
                     temp_files.append(imagery_temp)
-                    
+
                     # Add proper georeferencing if needed
-                    imagery_georef = self.add_proper_georeferencing(imagery_temp, bounds)
+                    imagery_georef = self.add_proper_georeferencing(imagery_temp, download_bounds)
                     if imagery_georef != imagery_temp:
                         temp_files.append(imagery_georef)
                     

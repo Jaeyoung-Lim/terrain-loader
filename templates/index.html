@@ -509,6 +509,9 @@
                             <option value="3">3m - High detail (good coverage)</option>
                             <option value="10" selected>10m - Standard detail (default)</option>
                             <option value="30">30m - Lower detail (small files)</option>
+                            <option value="50">50m - Low detail (tiny files)</option>
+                            <option value="100">100m - Very low detail (minimal files)</option>
+                            <option value="200">200m - Coarse detail (minimal files)</option>
                         </select>
                         <div class="resolution-info">
                             <small><i class="fas fa-info-circle"></i> Higher resolutions provide more detail but larger file sizes. 1m may not be available in all areas.</small>
@@ -1055,7 +1058,7 @@
                 <div class="status-success">
                     <i class="fas fa-check-circle"></i> 
                     Download completed successfully!
-                    <a href="/api/download/${jobId}" class="download-link" download>
+                    <a href="/download/${jobId}" class="download-link" download>
                         <i class="fas fa-download"></i> Download Files
                     </a>
                 </div>
